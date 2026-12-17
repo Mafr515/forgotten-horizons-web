@@ -1,0 +1,83 @@
+name: Forgotten Horizons • Boosty
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '4,14,24,34,44,54 * * * *'
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: forgotten-horizons-pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Read the public RUB goal and build the site
+        id: build
+        shell: bash
+        run: |
+          set -eu
+          mkdir _site
+          cp -r index.html gallery.js gallery.css *.jpg *.ttf *-license.txt valley _site/
+          python3 - <<'PY'
+          import json, os, re, math
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          def fetch(url):
+              with urlopen(Request(url, headers={'User-Agent':'Forgotten-Horizons-Goal/1.0','Cache-Control':'no-cache'}),timeout=25) as r:
+                  return r.read(5000000).decode('utf-8')
+          url='https://boosty.to/forgotten_horizons'
+          source=fetch(url)
+          tag=re.search(r'<script\b[^>]*\bid=["\x27]initial-state["\x27][^>]*>',source)
+          if not tag:
+              raise ValueError('Boosty public state missing')
+          goals=json.JSONDecoder().raw_decode(source[tag.end():].lstrip())[0]['target']['targets']['data']
+          goal=next(g for g in goals if g['id']==849658 and g['bloggerUrl']=='forgotten_horizons' and g['type']=='money')
+          amount=goal['currencyCurrentSums']['RUB']
+          target=goal['currencyTargetSums']['RUB']
+          if not all(type(v) in (int,float) and math.isfinite(v) and v>=0 for v in (amount,target)) or target!=10000:
+              raise ValueError('Unexpected goal or currency')
+          def fmt(n):
+              return f'{n:,.2f}'.rstrip('0').rstrip('.').replace(',','\u00a0').replace('.',',')
+          pct=math.floor(10000*amount/target)/100
+          status='Цель достигнута' if amount>=target else 'Сбор открыт'
+          if goal.get('finishTime') and amount<target:
+              status='Сбор завершён'
+          block=f'''<section id="fund"><div class="row"><h2>Ход сбора</h2><div class="status">{status}</div></div><div class="row amount"><div><strong>{fmt(amount)} ₽</strong> из {fmt(target)} ₽</div><b>{fmt(pct)}%</b></div><progress max="{target}" value="{min(amount,target)}" aria-label="Собрано рублей"></progress><p>Данные из цели «Графическое обновление Forgotten Horizons» <a href="{url}">на Boosty</a>.</p></section>'''
+          path=Path('_site/index.html')
+          html=path.read_text()
+          html,hits=re.subn(r'<section id="fund">.*?</section>',lambda _:block,html,flags=re.S)
+          if hits!=1:
+              raise ValueError('Expected one fund section')
+          html=html.replace('Для этого планирую собрать 10 000 ₽','Цель сбора — 10 000 ₽').replace('О старте сбора и покупке моделей расскажу на Boosty.', 'За ходом сбора можно следить на Boosty.').replace('За планами и стартом сбора','За ходом сбора')
+          path.write_text(html)
+          publish=True
+          if os.environ['GITHUB_EVENT_NAME']=='schedule':
+              live=fetch('https://mafr515.github.io/forgotten-horizons-web/')
+              publish=block not in live
+          print(status,fmt(amount),'RUB /',fmt(target),'RUB')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+              print('publish='+str(publish).lower(),file=f)
+          PY
+      - uses: actions/upload-pages-artifact@v4
+        if: steps.build.outputs.publish == 'true'
+        with:
+          path: _site
+      - uses: actions/deploy-pages@v4
+        id: deployment
+        if: steps.build.outputs.publish == 'true'
